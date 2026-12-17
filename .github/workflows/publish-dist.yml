@@ -34,6 +34,8 @@ jobs:
           for p in pathlib.Path('root').rglob('*.json'):
               json.loads(p.read_text())
           PYJSON
+      - name: Test AWG Home export
+        run: sh tests/test-awg-home-profile.sh
       - name: Build release archive and checksum
         shell: bash
         run: |

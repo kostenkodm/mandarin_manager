@@ -482,6 +482,69 @@ free_ip_for() {
     return 1
 }
 
+# Copy only configured AWG parameters. Supports AWG 1.x, 2.x and 3.1.
+write_awg_client_options() {
+    _mm_target=$1
+    _mm_mtu=$(uci_get "network.$_mm_target.mtu")
+    [ -n "$_mm_mtu" ] || _mm_mtu=$(cat "/sys/class/net/$_mm_target/mtu" 2>/dev/null || true)
+    case "$_mm_mtu" in ''|*[!0-9]*) ;; *) printf 'MTU = %s\n' "$_mm_mtu" ;; esac
+    for _mm_spec in \
+      jc:Jc jmin:Jmin jmax:Jmax s1:S1 s2:S2 s3:S3 s4:S4 \
+      h1:H1 h2:H2 h3:H3 h4:H4 i1:I1 i2:I2 i3:I3 i4:I4 i5:I5 \
+      header_protection_key:HeaderProtectionKey \
+      content_padding_addition:ContentPaddingAddition \
+      rekey_after_time:RekeyAfterTime rekey_timeout:RekeyTimeout \
+      reject_after_time:RejectAfterTime keepalive_timeout:KeepaliveTimeout \
+      max_handshake_attempts:MaxHandshakeAttempts \
+      random_trailers:RandomTrailers disable_cookies:DisableCookies; do
+        _mm_key=${_mm_spec%%:*}
+        _mm_label=${_mm_spec#*:}
+        _mm_value=$(uci_get "network.$_mm_target.awg_$_mm_key")
+        [ -n "$_mm_value" ] || _mm_value=$(uci_get "network.$_mm_target.$_mm_key")
+        [ -n "$_mm_value" ] || continue
+        case "$_mm_key" in
+            random_trailers|disable_cookies)
+                case "$_mm_value" in
+                    1|true|yes|on) _mm_value=on ;;
+                    0|false|no|off) _mm_value=off ;;
+                    *) fail "Invalid $_mm_label on $_mm_target" ;;
+                esac ;;
+        esac
+        printf '%s = %s\n' "$_mm_label" "$_mm_value"
+    done
+}
+
+# Correct the exported profile in memory; never overwrite its saved
+# PrivateKey, PresharedKey, Address, DNS, Endpoint or peer configuration.
+render_home_profile() {
+    _mm_file=$1
+    _mm_opts=$(mktemp /tmp/mandarin-home-options.XXXXXX) || fail 'Cannot create temp options'
+    _mm_rendered=$(mktemp /tmp/mandarin-home-profile.XXXXXX) || {
+        rm -f "$_mm_opts"; fail 'Cannot create temp profile'
+    }
+    chmod 600 "$_mm_opts" "$_mm_rendered"
+    if ! write_awg_client_options awg_home > "$_mm_opts"; then
+        rm -f "$_mm_opts" "$_mm_rendered"; fail 'Cannot export Home AWG options'
+    fi
+    if ! awk -v options="$_mm_opts" '
+      /^\[Interface\][[:space:]]*$/ {
+          inside=1; interfaces++; print
+          while ((getline opt < options) > 0) print opt
+          close(options); next
+      }
+      /^\[Peer\][[:space:]]*$/ { inside=0; peers++; print; next }
+      inside && /^[[:space:]]*(MTU|Jc|Jmin|Jmax|S[1-4]|H[1-4]|I[1-5]|HeaderProtectionKey|ContentPaddingAddition|RekeyAfterTime|RekeyTimeout|RejectAfterTime|KeepaliveTimeout|MaxHandshakeAttempts|RandomTrailers|DisableCookies)[[:space:]]*=/ { next }
+      { print }
+      END { if (interfaces != 1 || peers != 1) exit 2 }
+    ' "$_mm_file" > "$_mm_rendered"; then
+        rm -f "$_mm_opts" "$_mm_rendered"; fail 'Invalid saved Home profile'
+    fi
+    client_profile "$_mm_rendered"
+    _mm_result=$?
+    rm -f "$_mm_opts" "$_mm_rendered"
+    return "$_mm_result"
+}
+
 create_profile_for() {
     target=$1; profile=$2; client_private=$3; psk=$4; ip4=$5
     port=$(uci_get "network.$target.listen_port")
@@ -495,13 +558,7 @@ create_profile_for() {
     serverip=${serverip%/*}
     {
         printf '[Interface]\nPrivateKey = %s\nAddress = %s/32\nDNS = %s\n' "$client_private" "$ip4" "$serverip"
-        for prop in jc jmin jmax s1 s2 h1 h2 h3 h4; do
-            value=$(uci_get "network.$target.awg_$prop")
-            [ -n "$value" ] || value=$(uci_get "network.$target.$prop")
-            [ -n "$value" ] || continue
-            case "$prop" in jc) out=Jc ;; jmin) out=Jmin ;; jmax) out=Jmax ;; *) out=$(printf '%s' "$prop" | tr '[:lower:]' '[:upper:]') ;; esac
-            printf '%s = %s\n' "$out" "$value"
-        done
+        write_awg_client_options "$target"
         printf '\n[Peer]\nPublicKey = %s\nPresharedKey = %s\nEndpoint = %s:%s\nAllowedIPs = 0.0.0.0/0\nPersistentKeepalive = 25\n' "$pub" "$psk" "$endpoint" "$port"
     } > "$profile" || fail 'Cannot write client profile'
     chmod 600 "$profile"
@@ -624,7 +681,11 @@ cancel_migration() {
 get_managed_profile() {
     iface=$1; client=$2
     managed_section "$iface" "$client" >/dev/null || fail 'Managed client not found'
-    client_profile "/etc/mandarin-vpn/clients/$iface/$client.conf"
+    if [ "$iface" = awg_home ]; then
+        render_home_profile "/etc/mandarin-vpn/clients/$iface/$client.conf"
+    else
+        client_profile "/etc/mandarin-vpn/clients/$iface/$client.conf"
+    fi
 }
 
 case "${1:-}" in

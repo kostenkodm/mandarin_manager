@@ -12,6 +12,8 @@ jobs:
           for f in install.sh uninstall.sh update.sh root/usr/bin/mandarin-vpn root/usr/bin/mandarin-vpn-guest-prepare root/usr/bin/mandarin-vpn-guest-diagnose root/usr/libexec/rpcd/mandarinvpn; do
             sh -n "$f"
           done
+      - name: Test AWG Home export
+        run: sh tests/test-awg-home-profile.sh
       - name: Check LuCI JavaScript
         run: node --check root/www/luci-static/resources/view/mandarin-vpn/index.js
       - name: Check JSON
